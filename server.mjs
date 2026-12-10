@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -109,12 +110,39 @@ function validateChatRequest(body) {
   }
   const temperature = body.generationConfig?.temperature;
   if (
+    body.generationConfig !== undefined
+    && (!body.generationConfig || typeof body.generationConfig !== 'object' || Array.isArray(body.generationConfig))
+  ) {
+    return 'Generation settings must be a JSON object.';
+  }
+  if (
     temperature !== undefined
     && (typeof temperature !== 'number' || !Number.isFinite(temperature) || temperature < 0 || temperature > 2)
   ) {
     return 'Temperature must be a number between 0 and 2.';
   }
+  const maxOutputTokens = body.generationConfig?.maxOutputTokens;
+  if (
+    maxOutputTokens !== undefined
+    && (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 8192)
+  ) {
+    return 'Maximum response length must be an integer between 1 and 8192 tokens.';
+  }
+  const allowedGenerationSettings = new Set(['temperature', 'maxOutputTokens']);
+  if (Object.keys(body.generationConfig || {}).some((key) => !allowedGenerationSettings.has(key))) {
+    return 'Only temperature and maximum response length can be configured.';
+  }
   return null;
+}
+
+function matchesAccessToken(received, expected) {
+  if (typeof received !== 'string' || Buffer.byteLength(received) > 1024) return false;
+  const receivedBytes = Buffer.from(received);
+  const expectedBytes = Buffer.from(expected);
+  const comparable = Buffer.alloc(expectedBytes.length);
+  receivedBytes.copy(comparable, 0, 0, expectedBytes.length);
+  const matches = timingSafeEqual(comparable, expectedBytes);
+  return matches && receivedBytes.length === expectedBytes.length;
 }
 
 function safeUpstreamError(message, apiKey) {
@@ -127,8 +155,13 @@ function safeUpstreamError(message, apiKey) {
 
 export function createAppServer({
   apiKey = process.env.GEMINI_API_KEY,
+  accessToken = process.env.APNA_ACCESS_TOKEN,
   fetchImpl = globalThis.fetch,
 } = {}) {
+  const secureAccessToken = accessToken?.trim() || '';
+  if (secureAccessToken && Buffer.byteLength(secureAccessToken) < 32) {
+    throw new Error('APNA_ACCESS_TOKEN must contain at least 32 characters.');
+  }
   const requestCounts = new Map();
   let nextRateLimitCleanup = 0;
 
@@ -139,14 +172,15 @@ export function createAppServer({
     response.setHeader('Permissions-Policy', 'camera=(), microphone=()');
     response.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob:; connect-src 'self' https: wss:",
+      "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; worker-src 'self' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob:; connect-src 'self' https:",
     );
 
     const requestUrl = new URL(request.url || '/', 'http://localhost');
     if (request.method === 'GET' && requestUrl.pathname === '/api/health') {
       return jsonResponse(response, 200, {
         status: 'ok',
-        geminiConfigured: Boolean(apiKey || process.env.GEMINI_API_KEY),
+        geminiConfigured: Boolean(apiKey?.trim() || process.env.GEMINI_API_KEY?.trim()),
+        accessRequired: Boolean(secureAccessToken),
       });
     }
 
@@ -160,12 +194,21 @@ export function createAppServer({
       }
       const address = request.socket.remoteAddress || 'unknown';
       const limit = requestCounts.get(address);
-      if (limit?.resetAt > now && limit.count >= 30) {
+      if (limit?.resetAt > now && limit.count >= 20) {
         return jsonResponse(response, 429, { error: 'Too many chat requests. Please wait a minute and try again.' });
       }
       requestCounts.set(address, limit?.resetAt > now
         ? { count: limit.count + 1, resetAt: limit.resetAt }
         : { count: 1, resetAt: now + 60_000 });
+
+      if (
+        secureAccessToken
+        && !matchesAccessToken(request.headers['x-apna-access-token'], secureAccessToken)
+      ) {
+        return jsonResponse(response, 401, {
+          error: 'Workspace access is protected. Add its session-only access token in Settings → AI & API.',
+        });
+      }
 
       try {
         const body = await readJsonBody(request);
@@ -182,9 +225,8 @@ export function createAppServer({
         const safeKey = key.trim();
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 60_000);
-        let upstream;
         try {
-          upstream = await fetchImpl(
+          const upstream = await fetchImpl(
             `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(body.model)}:generateContent`,
             {
               method: 'POST',
@@ -194,29 +236,32 @@ export function createAppServer({
               },
               body: JSON.stringify({
                 contents: body.contents,
-                generationConfig: body.generationConfig,
+                generationConfig: {
+                  temperature: body.generationConfig?.temperature ?? 0.7,
+                  maxOutputTokens: body.generationConfig?.maxOutputTokens ?? 8192,
+                },
                 systemInstruction: body.systemInstruction,
               }),
               signal: controller.signal,
             },
           );
+
+          let result;
+          try {
+            result = await upstream.json();
+          } catch {
+            return jsonResponse(response, 502, { error: 'Gemini returned a response that could not be read.' });
+          }
+          if (!upstream.ok) {
+            const message = result.error?.message || `Gemini returned HTTP ${upstream.status}.`;
+            const safeMessage = safeUpstreamError(message, safeKey);
+            console.error(`Gemini upstream error (${upstream.status}): ${safeMessage}`);
+            return jsonResponse(response, upstream.status === 429 ? 429 : 502, { error: safeMessage });
+          }
+          return jsonResponse(response, 200, result);
         } finally {
           clearTimeout(timeout);
         }
-
-        let result;
-        try {
-          result = await upstream.json();
-        } catch {
-          return jsonResponse(response, 502, { error: 'Gemini returned a response that could not be read.' });
-        }
-        if (!upstream.ok) {
-          const message = result.error?.message || `Gemini returned HTTP ${upstream.status}.`;
-          const safeMessage = safeUpstreamError(message, safeKey);
-          console.error(`Gemini upstream error (${upstream.status}): ${safeMessage}`);
-          return jsonResponse(response, upstream.status === 429 ? 429 : 502, { error: safeMessage });
-        }
-        return jsonResponse(response, 200, result);
       } catch (error) {
         if (response.headersSent || response.destroyed) return;
         const statusCode = error.statusCode || (error.name === 'AbortError' ? 504 : 500);
@@ -246,7 +291,7 @@ export function createAppServer({
     try {
       if (!statSync(resolvedPath).isFile()) throw new Error('Not a file');
       response.writeHead(200, {
-        'Cache-Control': resolvedPath.endsWith('.html') ? 'no-cache' : 'public, max-age=3600',
+        'Cache-Control': 'no-cache',
         'Content-Type': mimeTypes[extname(resolvedPath)] || 'application/octet-stream',
       });
       if (request.method === 'HEAD') return response.end();
@@ -269,9 +314,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const server = createAppServer();
     server.listen(port, process.env.HOST || '127.0.0.1', () => {
       console.log(`apna.ai is listening on http://${process.env.HOST || '127.0.0.1'}:${port}`);
-      console.log(process.env.GEMINI_API_KEY
+      console.log(process.env.GEMINI_API_KEY?.trim()
         ? 'Gemini API key is configured on the server.'
         : 'No server Gemini key found. Configure GEMINI_API_KEY or add a session-only key in Settings.');
+      console.log(process.env.APNA_ACCESS_TOKEN?.trim()
+        ? 'Workspace access protection is enabled.'
+        : 'Workspace access protection is disabled; put public deployments behind an authenticated gateway or configure APNA_ACCESS_TOKEN.');
     });
   }
 }
